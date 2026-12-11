@@ -16,6 +16,11 @@ import { JourneysModule } from './journeys/journeys.module';
 import { CacheModule } from './common/cache.module';
 import { LyricsModule } from './lyrics/lyrics.module';
 import { ProfilesModule } from './profiles/profiles.module';
+import { AudioModule } from './audio/audio.module';
+import { PodcastsModule } from './podcasts/podcasts.module';
+import { SearchModule } from './search/search.module';
+import { SpotifyModule } from './spotify/spotify.module';
+import { RoomsModule } from './rooms/rooms.module';
 
 @Module({
   imports: [
@@ -62,6 +67,11 @@ import { ProfilesModule } from './profiles/profiles.module';
     CacheModule,
     LyricsModule,
     ProfilesModule,
+    AudioModule,
+    PodcastsModule,
+    SearchModule,
+    SpotifyModule,
+    RoomsModule,
   ],
   controllers: [],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

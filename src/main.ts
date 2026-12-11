@@ -5,9 +5,15 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import compression from 'compression';
 import { getJwtSecret } from './auth/jwt-secret.util';
+import { CircularJsonGuardFilter } from './common/filters/circular-json.guard';
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection (logged, server kept alive):', reason);
+});
+// Safety: catch any route handler that accidentally rejects after headers are sent.
+// Without this, NestJS falls back to Express json(), which crashes on circular bodies.
+process.on('uncaughtException', (err) => {
+  console.error('[uncaught]', err?.message || err);
 });
 
 function validateEnv() {
@@ -28,8 +34,27 @@ function validateEnv() {
 async function bootstrap() {
   validateEnv();
   const app = await NestFactory.create(AppModule);
+  // Prevent circular-JSON crashes from ever hitting the response layer.
+  app.useGlobalFilters(new CircularJsonGuardFilter());
 
   app.setGlobalPrefix('api/v1');
+  app.use((req: any, res: any, next: any) => {
+    const url = req.url || '';
+    if (url.startsWith('/search') || url.startsWith('/api/search')) {
+      req.url = url.replace(/^\/api\/search/, '/api/v1/search').replace(/^\/search/, '/api/v1/search');
+    } else if (url.startsWith('/library') || url.startsWith('/api/library')) {
+      req.url = url.replace(/^\/api\/library/, '/api/v1/library').replace(/^\/library/, '/api/v1/library');
+    } else if (url.startsWith('/playlists') || url.startsWith('/api/playlists')) {
+      req.url = url.replace(/^\/api\/playlists/, '/api/v1/playlists').replace(/^\/playlists/, '/api/v1/playlists');
+    } else if (url.startsWith('/podcasts') || url.startsWith('/api/podcasts')) {
+      req.url = url.replace(/^\/api\/podcasts/, '/api/v1/podcasts').replace(/^\/podcasts/, '/api/v1/podcasts');
+    } else if (url.startsWith('/integrations') || url.startsWith('/api/integrations')) {
+      req.url = url.replace(/^\/api\/integrations/, '/api/v1/integrations').replace(/^\/integrations/, '/api/v1/integrations');
+    } else if ((url.startsWith('/rooms') || url.startsWith('/api/rooms')) && !url.startsWith('/api/v1/')) {
+      req.url = url.replace(/^\/api\/rooms/, '/api/v1/rooms').replace(/^\/rooms/, '/api/v1/rooms');
+    }
+    next();
+  });
   app.use(
     helmet({
       contentSecurityPolicy: false,
@@ -71,7 +96,7 @@ async function bootstrap() {
   }));
 
   const swaggerConfig = new DocumentBuilder()
-    .setTitle('Yazh Isai API')
+    .setTitle('Nisha Tunez API')
     .setDescription('Music Intelligence Core: catalog, streaming, lyrics, library, profiles')
     .setVersion('1.0.0')
     .addBearerAuth()

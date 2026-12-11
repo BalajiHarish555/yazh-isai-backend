@@ -7,6 +7,13 @@ export class LibraryController {
   constructor(private readonly libraryService: LibraryService) {}
 
   @UseGuards(JwtAuthGuard)
+  @Get('unified')
+  async getUnifiedLibrary(@Req() req: any) {
+    const userId = req.user?.userId || '';
+    return this.libraryService.getUnifiedLibrary(userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post('tracks/:id/like')
   async likeTrack(@Param('id') id: string, @Req() req: any) {
     const userId = req.user?.userId || '';

@@ -1,8 +1,11 @@
 import { Module } from '@nestjs/common';
 import { LibraryController } from './library.controller';
 import { LibraryService } from './library.service';
+import { DatabaseModule } from '../database/database.module';
+import { SpotifyModule } from '../spotify/spotify.module';
 
 @Module({
+  imports: [DatabaseModule, SpotifyModule],
   controllers: [LibraryController],
   providers: [LibraryService],
   exports: [LibraryService],

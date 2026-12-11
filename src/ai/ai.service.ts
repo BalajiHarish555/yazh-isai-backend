@@ -36,4 +36,17 @@ export class AIService {
       {}
     );
   }
+
+  async rankReelsWithAI(userTasteSummary: string, candidateTracks: Array<{ id: string; title: string; artist: string; mood?: string }>) {
+    const prompt = `Given listener taste profile: "${userTasteSummary}", rank and score the following track candidates from 0 to 100 based on how well they match the user's emotional and musical preferences:\n${JSON.stringify(candidateTracks, null, 2)}`;
+    try {
+      const res = await this.provider.generateStructuredOutput<Array<{ id: string; score: number; reason: string }>>(
+        { prompt, systemPrompt: 'You are an advanced AI music recommendation engine. Return JSON array of ranked tracks with id, score, and reason.' },
+        {}
+      );
+      return res;
+    } catch {
+      return null;
+    }
+  }
 }

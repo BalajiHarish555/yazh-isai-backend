@@ -604,7 +604,7 @@ export class ReelsFeedService implements OnModuleInit {
           artists,
           albumArt: t.artworkUrl || undefined,
           duration: typeof t.duration === 'number' ? t.duration : undefined,
-          source: 'Yazh Catalog',
+          source: 'Nisha Tunez Catalog',
           provider: 'catalog' as const,
           moodTags,
           genre: t.genre || null,

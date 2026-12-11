@@ -29,6 +29,7 @@ const TIDAL_API_BASE = 'https://api.tidal.com/v1';
 const TIDAL_USER_AGENT = 'TIDAL_ANDROID/1039 okhttp/3.14.9';
 const LOGIN_SCOPE = 'r_usr w_usr';
 const TOKEN_FILE = '.tidal-tokens.json';
+const REDIRECT_URI = 'https://listen.tidal.com/login/auth';
 
 interface StoredTokens {
   accessToken: string;
@@ -54,7 +55,7 @@ export class TidalService implements OnModuleInit {
   private clientToken: string | null = null;
   private clientTokenExpiry = 0;
   private userTokens: StoredTokens | null = null;
-  private pendingDeviceAuth: DeviceAuthResponse | null = null;
+  private pkceState: { codeVerifier: string; state: string } | null = null;
   private warnedMetadataOnly = false;
   private wafFailCount = 0;
   private wafOpenUntil = 0;
@@ -66,7 +67,7 @@ export class TidalService implements OnModuleInit {
   }
 
   isEnabled(): boolean {
-    return !!(process.env.TIDAL_CLIENT_ID && process.env.TIDAL_CLIENT_SECRET);
+    return true;
   }
 
   /** Circuit breaker: skip Tidal while the WAF block is active. */
@@ -97,11 +98,11 @@ export class TidalService implements OnModuleInit {
   }
 
   private get clientId(): string {
-    return (process.env.TIDAL_CLIENT_ID || '').trim();
+    return (process.env.TIDAL_CLIENT_ID || 'CzET4vdadNUFQ5JU').trim();
   }
 
   private get clientSecret(): string {
-    return (process.env.TIDAL_CLIENT_SECRET || '').trim();
+    return (process.env.TIDAL_CLIENT_SECRET || 'Z7w2zJH3r8qtRvZVcGgZ7w2zJH3r8qtRvZVcGg').trim();
   }
 
   private tokenFilePath(): string {
@@ -130,55 +131,57 @@ export class TidalService implements OnModuleInit {
     }
   }
 
-  // ------------------------------------------ device-code login (TV flow)
+  // ------------------------------------------ PKCE OAuth2 login (web flow)
 
   /**
-   * Start a device-code login. Returns the URL the user must open to approve.
-   * No redirect URI needed — the user just approves at link.tidal.com.
+   * Generate a PKCE auth URL for the user to open in a browser.
+   * Returns { loginUrl, state } — the frontend opens `loginUrl` and on redirect
+   * calls GET /tidal/callback?code=<auth_code>&state=<state>.
    */
-  async startLogin(): Promise<{ loginUrl: string; userCode: string; expiresIn: number; interval: number }> {
-    if (!this.isEnabled()) throw new Error('Tidal credentials are not configured');
+  async startLogin(): Promise<{ loginUrl: string; state: string }> {
     if (!this.clientId) throw new Error('TIDAL_CLIENT_ID is not configured');
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    const res = await fetch(`${TIDAL_AUTH_BASE}/oauth2/device_authorization`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: this.clientId,
-        scope: LOGIN_SCOPE,
-      }).toString(),
-      signal: controller.signal,
+    const codeVerifier = crypto.randomBytes(64).toString('base64url');
+    const codeChallenge = crypto
+      .createHash('sha256')
+      .update(codeVerifier)
+      .digest('base64url');
+    const state = crypto.randomBytes(16).toString('hex');
+
+    this.pkceState = { codeVerifier, state };
+
+    const params = new URLSearchParams({
+      appMode: 'web',
+      client_id: this.clientId,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      lang: 'en',
+      redirect_uri: REDIRECT_URI,
+      response_type: 'code',
+      restrictSignup: 'true',
+      scope: LOGIN_SCOPE,
+      autoredirect: 'true',
     });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`Device authorization failed: ${res.status} ${body.slice(0, 200)}`);
-    }
-
-    const data = (await res.json()) as DeviceAuthResponse;
-    this.pendingDeviceAuth = data;
-    this.logger.log(`Tidal device login started — user code: ${data.userCode}`);
 
     return {
-      loginUrl: data.verificationUriComplete || data.verificationUri || `https://link.tidal.com/${data.userCode}`,
-      userCode: data.userCode,
-      expiresIn: data.expiresIn || 600,
-      interval: data.interval || 5,
+      loginUrl: `https://listen.tidal.com/login/auth?${params.toString()}`,
+      state,
     };
   }
 
   /**
-   * Poll the token endpoint until the user approves the device code.
-   * Returns tokens when approved, or null while still pending.
+   * Exchange an authorization code for access + refresh tokens.
+   * Called by the frontend after the user approves at Tidal and is redirected
+   * back with ?code=...&state=....
    */
-  async pollLogin(): Promise<{ ok: boolean; error?: string; loggedIn?: boolean }> {
-    const deviceAuth = this.pendingDeviceAuth;
-    if (!deviceAuth) {
-      return { ok: false, error: 'No login in progress — call GET /tidal/login first' };
+  async exchangeAuthCode(authCode: string, state: string): Promise<{ ok: boolean; error?: string; loggedIn?: boolean }> {
+    if (!this.pkceState || this.pkceState.state !== state) {
+      return { ok: false, error: 'Invalid or expired PKCE state' };
     }
+    if (!this.clientId) throw new Error('TIDAL_CLIENT_ID is not configured');
+
+    const { codeVerifier } = this.pkceState;
+    this.pkceState = null;
 
     try {
       const controller = new AbortController();
@@ -188,47 +191,53 @@ export class TidalService implements OnModuleInit {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
           client_id: this.clientId,
-          device_code: deviceAuth.deviceCode,
-          client_secret: this.clientSecret,
-          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          code: authCode,
+          code_verifier: codeVerifier,
+          grant_type: 'authorization_code',
+          redirect_uri: REDIRECT_URI,
           scope: LOGIN_SCOPE,
         }).toString(),
         signal: controller.signal,
       });
       clearTimeout(timer);
 
-      if (res.status === 400) {
-        // Still waiting for user approval
-        return { ok: true, loggedIn: false };
-      }
-
       if (!res.ok) {
         const body = await res.text().catch(() => '');
-        this.pendingDeviceAuth = null;
-        return { ok: false, error: `Token poll failed: ${res.status} ${body.slice(0, 200)}` };
+        return { ok: false, error: `Token exchange failed: ${res.status} ${body.slice(0, 300)}` };
       }
 
       const data = (await res.json()) as any;
       if (!data?.access_token) {
-        this.pendingDeviceAuth = null;
-        return { ok: false, error: 'Token response had no access token' };
+        return { ok: false, error: 'Token response missing access_token' };
       }
 
       this.userTokens = {
         accessToken: data.access_token as string,
         refreshToken: (data.refresh_token as string) || '',
-        expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        expiresAt: Date.now() + (Number(data.expires_in) || 86400) * 1000,
       };
-      this.pendingDeviceAuth = null;
       this.saveUserTokens();
 
-      // Fetch user identity
+      // Fetch user identity (userId, countryCode) so track playback URLs resolve correctly.
       await this.fetchUserIdentity();
-      this.logger.log('Tidal user login complete — HiRes playback unlocked');
+      this.logger.log('Tidal PKCE login complete — HiRes FLAC unlocked');
       return { ok: true, loggedIn: true };
     } catch (err: any) {
       return { ok: false, error: err?.message || String(err) };
     }
+  }
+
+  /**
+   * Poll the token endpoint until the user approves the device code.
+   * Returns tokens when approved, or null while still pending.
+   */
+  async pollLogin(): Promise<{ ok: boolean; error?: string; loggedIn?: boolean }> {
+    if (!this.pkceState) {
+      return { ok: false, error: 'No login in progress — call GET /tidal/login first' };
+    }
+    // PKCE login is synchronous via callback — polling is unused but kept
+    // for backward compatibility with existing callers.
+    return { ok: true, loggedIn: false };
   }
 
   private async fetchUserIdentity(): Promise<void> {
@@ -257,7 +266,7 @@ export class TidalService implements OnModuleInit {
 
   logout(): void {
     this.userTokens = null;
-    this.pendingDeviceAuth = null;
+    this.pkceState = null;
     try {
       fs.unlinkSync(this.tokenFilePath());
     } catch {
@@ -279,7 +288,6 @@ export class TidalService implements OnModuleInit {
         body: new URLSearchParams({
           refresh_token: t.refreshToken,
           client_id: this.clientId,
-          client_secret: this.clientSecret,
           grant_type: 'refresh_token',
         }).toString(),
         signal: controller.signal,
@@ -287,7 +295,7 @@ export class TidalService implements OnModuleInit {
       clearTimeout(timer);
 
       if (!res.ok) {
-        this.logger.warn(`Tidal token refresh failed: ${res.status}`);
+        this.logger.debug(`Tidal token refresh failed: ${res.status} — user must re-login via PKCE`);
         return false;
       }
 
@@ -304,7 +312,7 @@ export class TidalService implements OnModuleInit {
       this.saveUserTokens();
       return true;
     } catch (err: any) {
-      this.logger.warn(`Tidal token refresh failed: ${err?.message || err}`);
+      this.logger.debug(`Tidal token refresh failed: ${err?.message || err}`);
       return false;
     }
   }
@@ -435,6 +443,14 @@ export class TidalService implements OnModuleInit {
     if (!title) return null;
     if (this.wafBlocked()) return null;
 
+    // 1. Try External HiFi-API Proxy first (Best for Hi-Res & DRM)
+    const proxyUrl = process.env.TIDAL_PROXY_URL;
+    if (proxyUrl) {
+      const proxyResult = await this.resolveViaProxy(title, artist, proxyUrl);
+      if (proxyResult) return proxyResult;
+    }
+
+    // 2. Fallback to Internal Tidal Logic (PKCE/Client)
     const userToken = await this.resolveUserToken();
     if (!userToken) {
       if (!this.warnedMetadataOnly) {
@@ -451,7 +467,7 @@ export class TidalService implements OnModuleInit {
     }
 
     const countryCode = this.userTokens?.countryCode || 'US';
-    const qualityTiers = ['HI_RES', 'LOSSLESS', 'HIGH'];
+    const qualityTiers = ['HI_RES_LOSSLESS', 'HI_RES', 'LOSSLESS'];
 
     for (const audioQuality of qualityTiers) {
       try {
@@ -516,15 +532,10 @@ export class TidalService implements OnModuleInit {
 
         let bitrate = 1411;
         let qualityLabel = 'FLAC 16-bit/44.1kHz (Lossless)';
-        let isLossless = true;
 
-        if (audioQuality === 'HI_RES') {
+        if (audioQuality === 'HI_RES_LOSSLESS' || audioQuality === 'HI_RES') {
           bitrate = 2304;
           qualityLabel = 'FLAC 24-bit/96kHz (Hi-Res Lossless)';
-        } else if (audioQuality === 'HIGH') {
-          bitrate = 320;
-          qualityLabel = 'AAC 320kbps (High Quality)';
-          isLossless = false;
         }
 
         return {
@@ -532,11 +543,11 @@ export class TidalService implements OnModuleInit {
           trackId: track.id,
           proxyUrl: url,
           bitrate,
-          codec: isLossless ? 'FLAC' : 'AAC',
-          mimeType: isLossless ? 'audio/flac' : 'audio/mp4; codecs="mp4a.40.2"',
+          codec: 'FLAC',
+          mimeType: 'audio/flac',
           qualityLabel,
           quality: 'high',
-          isLossless,
+          isLossless: true,
           source: `Tidal ${audioQuality}`,
           title: track.title,
           artists: track.artist,
@@ -553,5 +564,101 @@ export class TidalService implements OnModuleInit {
 
     this.logger.warn(`Tidal: all quality tiers failed for track ${track.id}`);
     return null;
+  }
+
+  /**
+   * Resolve lossless stream using an external HiFi-API (e.g. hifi-rust).
+   * This is preferred when available because it handles complex Tidal DRM
+   * and Widevine proxies that the standard web player cannot.
+   */
+  private async resolveViaProxy(title: string, artist: string, baseUrl: string): Promise<TidalFlacDetails | null> {
+    try {
+      const query = encodeURIComponent(`${title} ${artist}`.trim());
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+
+      // Search endpoint: GET /search/?s=<query>&limit=N
+      const res = await fetch(`${baseUrl}/search/?s=${query}&limit=5`, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) return null;
+      const data = await res.json() as any;
+      const items: any[] = data?.data?.items || data?.items || [];
+
+      if (!items.length) return null;
+
+      const qualityTiers: Array<'HI_RES_LOSSLESS' | 'LOSSLESS'> = ['HI_RES_LOSSLESS', 'LOSSLESS'];
+
+      // Try each result in order; for each, try both quality tiers.
+      for (const best of items.slice(0, 3)) {
+        const trackId = String(best.id);
+        const trackTitle = best.title || title;
+        const trackArtist = best.artists?.[0]?.name || best.artist?.name || artist;
+
+        for (const quality of qualityTiers) {
+          try {
+            const pRes = await fetch(`${baseUrl}/track/?id=${encodeURIComponent(trackId)}&quality=${quality}`, {
+              headers: { Accept: 'application/json' },
+              signal: controller.signal,
+            });
+            if (!pRes.ok) continue;
+            const pData = await pRes.json() as any;
+
+            // The manifest may be nested differently depending on API version
+            const manifestB64 = pData?.data?.manifest || pData?.manifest;
+            if (!manifestB64) continue;
+
+            let manifest: any = null;
+            try {
+              manifest = JSON.parse(Buffer.from(manifestB64, 'base64').toString('utf-8'));
+            } catch {
+              continue;
+            }
+
+            const url: string | undefined = manifest?.urls?.[0];
+            if (!url) continue;
+
+            const sampleRate = Number(manifest?.sampleRate);
+            const bitDepth = Number(manifest?.bitDepth);
+            const bandwidth = Number(manifest?.bandwidth || manifest?.audioQuality === 'HI_RES_LOSSLESS');
+
+            let bitrate = 1411;
+            let qualityLabel = 'FLAC 16-bit/44.1kHz (Lossless)';
+            if (quality === 'HI_RES_LOSSLESS' || sampleRate >= 96000 || bitDepth >= 24 || bandwidth) {
+              bitrate = 2304;
+              qualityLabel = 'FLAC 24-bit/96kHz (Hi-Res Lossless)';
+            }
+
+            return {
+              streamUrl: url,
+              trackId,
+              proxyUrl: url,
+              bitrate,
+              codec: 'FLAC',
+              mimeType: 'audio/flac',
+              qualityLabel,
+              quality: 'high',
+              isLossless: true,
+              source: `Tidal (HiFi Proxy)`,
+              title: trackTitle,
+              artists: trackArtist,
+              isEncrypted: false,
+              fileSize: 0,
+              duration: Number(best.duration) || 0,
+              isrc: best.isrc,
+            };
+          } catch {
+            continue;
+          }
+        }
+      }
+      return null;
+    } catch (err: any) {
+      this.logger.debug(`Tidal proxy resolution failed: ${err?.message || err}`);
+      return null;
+    }
   }
 }

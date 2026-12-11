@@ -155,11 +155,16 @@ export class ProfilesService {
 
   async getHistory(userId: string, limit: string | number = 20) {
     const take = Math.max(1, Math.min(100, Number(limit) || 20));
-    return this.prisma.listeningEvent.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-      take,
-    });
+    try {
+      return await this.prisma.listeningEvent.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+        take,
+      });
+    } catch (err) {
+      console.error('[Profiles] getHistory error:', err);
+      return [];
+    }
   }
 
   async recordPlay(userId: string, dto: any) {

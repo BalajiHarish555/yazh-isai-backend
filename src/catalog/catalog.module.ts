@@ -5,5 +5,6 @@ import { EchoAddonModule } from './echo-addon/echo-addon.module';
 
 @Module({
   imports: [ArtistsModule, TracksModule, EchoAddonModule],
+  exports: [TracksModule],
 })
 export class CatalogModule {}

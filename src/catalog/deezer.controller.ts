@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Req, Res } from '@nestjs/common';
+import { Controller, Get, Param, Query, Req, Res } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 import { DeezerService } from './deezer.service';
@@ -9,6 +9,38 @@ const TRACK_ID_RE = /^[0-9]{1,15}$/;
 @Controller('deezer')
 export class DeezerController {
   constructor(private readonly deezerService: DeezerService) {}
+
+  /**
+   * Resolve a track by title+artist and return its HI-FI stream details.
+   * Frontend calls this to get the proxyUrl before playing.
+   */
+  @Get('resolve')
+  async resolve(
+    @Query('title') title: string,
+    @Query('artist') artist: string,
+    @Query('region') region: string = 'PE',
+  ) {
+    if (!title || !this.deezerService.isEnabled()) {
+      return { ok: false };
+    }
+    const details = await this.deezerService.getBestFlacStream(title, artist);
+    if (!details || !details.streamUrl) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      id: details.trackId,
+      streamUrl: details.proxyUrl,
+      qualityLabel: details.qualityLabel,
+      bitrate: details.bitrate,
+      codec: details.codec,
+      mimeType: details.mimeType,
+      source: details.source,
+      isLossless: details.isLossless,
+      fileSize: details.fileSize,
+      duration: details.duration,
+    };
+  }
 
   /**
    * Decrypting FLAC proxy. Serves a full-length lossless stream, honoring

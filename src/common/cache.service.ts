@@ -8,11 +8,16 @@ export class CacheService {
   private memoryCache = new Map<string, { value: any; expiresAt: number }>();
 
   constructor() {
+    const redisUrl = process.env.REDIS_URL;
     const host = process.env.REDIS_HOST || 'localhost';
     const port = parseInt(process.env.REDIS_PORT || '6379', 10);
 
     try {
-      this.redis = new Redis({
+      this.redis = redisUrl ? new Redis(redisUrl, {
+        lazyConnect: true,
+        enableOfflineQueue: false,
+        retryStrategy: () => null,
+      }) : new Redis({
         host,
         port,
         lazyConnect: true,
@@ -21,8 +26,6 @@ export class CacheService {
       });
 
       this.redis.on('error', () => {
-        // Fallback silently to in-memory map, but keep trying in the
-        // background — a Redis restart shouldn't permanently kill caching.
         this.redis = null;
         this.scheduleReconnect(host, port);
       });

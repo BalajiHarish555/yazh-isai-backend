@@ -3,10 +3,7 @@ generator prisma {
 }
 
 datasource db {
-  // PostgreSQL everywhere: local dev runs on the bundled pgserver instance
-  // (see scripts/local-pg.py), cloud runs on Render/Neon Postgres. One
-  // provider keeps `migrate deploy` honest in both places.
-  provider = "postgresql"
+  provider = "sqlite"
   url      = env("DATABASE_URL")
 }
 
@@ -30,7 +27,115 @@ model User {
   reelEvents      ReelEvent[]
   searchIntents   SearchIntent[]
   refreshTokens   RefreshToken[]
+  connectedAccounts ConnectedAccount[]
+  externalPlaylists ExternalPlaylist[]
+  podcastHistory    PodcastHistory[]
+  roomsCreated      Room[]          @relation("RoomHost")
+  roomMemberships   RoomMember[]
 }
+
+model Room {
+  id                String       @id @default(uuid())
+  name              String
+  description       String?
+  coverImage        String?
+  visibility        String       @default("PUBLIC") // PUBLIC, PRIVATE
+  status            String       @default("ACTIVE") // ACTIVE, IDLE, LOCKED, CLOSED
+  hostUserId        String
+  host              User         @relation("RoomHost", fields: [hostUserId], references: [id], onDelete: Cascade)
+  maxMembers        Int          @default(50)
+  voiceEnabled      Boolean      @default(false)
+  chatEnabled       Boolean      @default(true)
+  queueMode         String       @default("FIFO") // FIFO, VOTED, HOST
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  members           RoomMember[]
+  playbackState     RoomPlaybackState?
+  messages          RoomMessage[]
+  invitations       RoomInvitation[]
+  queue             RoomQueueItem[]
+}
+
+model RoomQueueItem {
+  id          String   @id @default(uuid())
+  roomId      String
+  room        Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  trackId     String
+  requestedBy String
+  position    Int
+  status      String   @default("PENDING") // PENDING, PLAYING, COMPLETED, REMOVED
+  addedAt     DateTime @default(now())
+  playedAt    DateTime?
+  removedAt   DateTime?
+
+  @@index([roomId])
+}
+
+model RoomQueueVote {
+  id          String   @id @default(uuid())
+  roomId      String
+  queueItemId String
+  userId      String
+  voteValue   Int      @default(1) // 1 for upvote, -1 for downvote
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([roomId, queueItemId, userId])
+}
+
+model RoomMember {
+  id        String   @id @default(uuid())
+  roomId    String
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      String   @default("MEMBER") // HOST, MODERATOR, MEMBER, LISTENER
+  status    String   @default("ACTIVE") // ACTIVE, DISCONNECTED, BANNED
+  joinedAt  DateTime @default(now())
+  lastSeenAt DateTime @updatedAt
+  isMuted   Boolean  @default(false)
+
+  @@unique([roomId, userId])
+}
+
+model RoomPlaybackState {
+  id                    String   @id @default(uuid())
+  roomId                String   @unique
+  room                  Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  currentTrackId        String?
+  playbackStatus        String   @default("PAUSED") // PLAYING, PAUSED, STOPPED
+  positionAtAnchor      Int      @default(0)
+  serverAnchorTimestamp DateTime @default(now())
+  playbackVersion       Int      @default(0)
+  updatedAt            DateTime  @updatedAt
+}
+
+model RoomInvitation {
+  id                  String   @id @default(uuid())
+  roomId              String
+  room                Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  invitedBy           String
+  invitationTokenHash String   @unique
+  invitedUserId       String?
+  expiresAt           DateTime
+  revokedAt           DateTime?
+  acceptedAt          DateTime?
+  createdAt           DateTime @default(now())
+}
+
+model RoomMessage {
+  id               String   @id @default(uuid())
+  roomId           String
+  room             Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId           String
+  content          String
+  messageType      String   @default("TEXT") // TEXT, SONG_SHARE, SYSTEM
+  metadata         String?  // JSON for song details
+  createdAt        DateTime @default(now())
+  editedAt         DateTime?
+  deletedAt        DateTime?
+}
+
 
 model Profile {
   id                String   @id @default(uuid())
@@ -41,12 +146,6 @@ model Profile {
   bio               String?
   country           String?
   preferredLanguage String?
-  // Cross-device library: liked songs + playlists as a stringified JSON
-  // snapshot of plain Song objects. (String, not Json: this SQLite
-  // connector rejects the Json type.) Relational tables
-  // (LikedTrack/PlaylistTrack) FK to the catalog Track table, so external
-  // songs (YouTube ids, local files) cannot live there — the snapshot
-  // carries full Song objects and works for any source.
   library           String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -122,7 +221,8 @@ model Track {
   artists          TrackArtist[]
   playlists        PlaylistTrack[]
   likedBy          LikedTrack[]
-  createdAt        DateTime @default(now())
+  history          ListeningEvent[]
+  createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
 
   @@index([title])
@@ -163,9 +263,6 @@ model PlaylistTrack {
 }
 
 model SharedPlaylist {
-  // Public share links for local-first playlists. Tracks are plain Song
-  // snapshots (any source: YouTube ids, local files) because relational
-  // PlaylistTrack rows FK to the catalog Track table.
   id        String   @id @default(uuid())
   ownerId   String
   owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
@@ -204,7 +301,7 @@ model FollowedArtist {
   userId    String
   artistId  String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  artist    Artist   @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  artist   Artist   @relation(fields: [artistId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
 
   @@id([userId, artistId])
@@ -213,29 +310,25 @@ model FollowedArtist {
 }
 
 model RefreshToken {
-  id        String   @id @default(uuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   hashedToken String   @unique
-  expiresAt  DateTime
-  revoked   Boolean  @default(false)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  expiresAt   DateTime
+  revoked     Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
   @@index([userId])
   @@index([hashedToken])
 }
 
-// Listening history. trackId is intentionally NOT an FK: real listening
-// happens on external providers (YouTube/Saavn ids) that never appear in the
-// local catalog — so each event carries a metadata SNAPSHOT (title/artist/
-// language/mood/era/…) of what was actually heard. Taste learning reads the
-// snapshot; eventType: play | complete | skip | replay.
 model ListeningEvent {
   id        String   @id @default(uuid())
   userId    String
   trackId   String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track     Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
   title     String
   artist    String   @default("")
   composer  String?
@@ -254,9 +347,6 @@ model ListeningEvent {
   @@index([trackId])
 }
 
-// Reels interaction events (impression/skip/play/like/not_interested/...).
-// trackId is deliberately NOT an FK: reel tracks come from external providers
-// (YouTube/Saavn ids), which never appear in the local catalog Track table.
 model ReelEvent {
   id        String   @id @default(uuid())
   userId    String
@@ -268,7 +358,6 @@ model ReelEvent {
   eventType String
   mood      String?
   dwellMs   Int      @default(0)
-  /// True when the reel came from the discovery (unexpected-gem) bucket.
   discovery Boolean  @default(false)
   createdAt DateTime @default(now())
 
@@ -277,8 +366,6 @@ model ReelEvent {
   @@index([createdAt])
 }
 
-// Recent search queries — search intent is a taste signal (language, era,
-// artist curiosity) and feeds candidate-query generation for the For You feed.
 model SearchIntent {
   id        String   @id @default(uuid())
   userId    String
@@ -287,4 +374,57 @@ model SearchIntent {
   createdAt DateTime @default(now())
 
   @@index([userId, createdAt])
+}
+
+model ConnectedAccount {
+  id                   String   @id @default(uuid())
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider             String
+  providerAccountId    String?
+  encryptedAccessToken String?
+  encryptedRefreshToken String?
+  tokenExpiry          DateTime?
+  scopes               String?
+  connectedAt          DateTime @default(now())
+  lastSyncedAt         DateTime?
+  status               String   @default("connected")
+
+  @@unique([userId, provider])
+  @@index([userId])
+}
+
+model ExternalPlaylist {
+  id                 String   @id @default(uuid())
+  userId             String
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider           String
+  externalPlaylistId String
+  name               String
+  description        String?
+  artworkUrl         String?
+  ownerName          String?
+  itemCount          Int      @default(0)
+  lastSyncedAt       DateTime @default(now())
+
+  @@unique([userId, provider, externalPlaylistId])
+  @@index([userId])
+}
+
+model PodcastHistory {
+  id               String   @id @default(uuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider         String
+  episodeId        String
+  title            String?
+  podcastTitle     String?
+  artworkUrl       String?
+  playbackPosition Int      @default(0)
+  duration         Int      @default(0)
+  completed        Boolean  @default(false)
+  lastPlayedAt     DateTime @default(now())
+
+  @@unique([userId, provider, episodeId])
+  @@index([userId])
 }

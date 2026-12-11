@@ -17,91 +17,101 @@ export class AuthService {
   }
 
   async register(dto: any) {
-    const email = typeof dto?.email === 'string' ? dto.email.trim() : '';
-    const username = typeof dto?.username === 'string' ? dto.username.trim() : '';
-    const { password } = dto || {};
-    if (!email || !username) {
-      throw new BadRequestException('Email and username are required');
-    }
+    try {
+      const email = typeof dto?.email === 'string' ? dto.email.trim() : '';
+      const username = typeof dto?.username === 'string' ? dto.username.trim() : '';
+      const { password } = dto || {};
+      if (!email || !username) {
+        throw new BadRequestException('Email and username are required');
+      }
 
-    const existingUser = await this.prisma.user.findFirst({
-      where: { OR: [{ email }, { username }] },
-    });
+      const existingUser = await this.prisma.user.findFirst({
+        where: { OR: [{ email }, { username }] },
+      });
 
-    if (existingUser) {
-      throw new ConflictException('Email or username already exists');
-    }
+      if (existingUser) {
+        throw new ConflictException('Email or username already exists');
+      }
 
-    const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await bcrypt.hash(password, 10);
 
-    const user = await this.prisma.user.create({
-      data: {
-        email,
-        username,
-        passwordHash,
-        profile: {
-          create: { displayName: username },
-        },
-        preferences: {
-          create: {
-            preferredGenres: JSON.stringify([]),
-            preferredArtists: JSON.stringify([]),
-            preferredMoods: JSON.stringify([]),
-            preferredLanguages: JSON.stringify([]),
+      const user = await this.prisma.user.create({
+        data: {
+          email,
+          username,
+          passwordHash,
+          profile: {
+            create: { displayName: username },
+          },
+          preferences: {
+            create: {
+              preferredGenres: JSON.stringify([]),
+              preferredArtists: JSON.stringify([]),
+              preferredMoods: JSON.stringify([]),
+              preferredLanguages: JSON.stringify([]),
+            },
           },
         },
-      },
-    });
+      });
 
-    return {
-      id: user.id,
-      email: user.email,
-      username: user.username,
-    };
-  }
-
-  async login(dto: any) {
-    const { email, identifier, password } = dto;
-    const loginId = identifier || email;
-    if (!loginId || typeof loginId !== 'string') {
-      throw new UnauthorizedException('Invalid credentials');
-    }
-    if (typeof password !== 'string' || !password) {
-      throw new UnauthorizedException('Invalid credentials');
-    }
-    const user = await this.prisma.user.findFirst({
-      where: { OR: [{ email: loginId }, { username: loginId }] },
-    });
-
-    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-      throw new UnauthorizedException('Invalid credentials');
-    }
-
-    const payload = { sub: user.id, email: user.email, role: user.role };
-    // jti guarantees every refresh token is unique, even when two are
-    // minted within the same second (JWT iat has 1s resolution — without
-    // this, rapid rotation produces byte-identical tokens that collide on
-    // the hashedToken unique constraint).
-    const refreshToken = this.jwtService.sign({ sub: user.id, jti: randomUUID() }, { expiresIn: '7d' });
-
-    await this.prisma.refreshToken.create({
-      data: {
-        userId: user.id,
-        hashedToken: this.hashToken(refreshToken),
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      },
-    });
-
-    return {
-      accessToken: this.jwtService.sign(payload),
-      refreshToken,
-      user: {
+      return {
         id: user.id,
         email: user.email,
         username: user.username,
-        role: user.role,
-      },
-    };
+      };
+    } catch (err) {
+      console.error('Register error details:', err);
+      throw err;
+    }
+  }
+
+  async login(dto: any) {
+    try {
+      const { email, identifier, password } = dto;
+      const loginId = identifier || email;
+      if (!loginId || typeof loginId !== 'string') {
+        throw new UnauthorizedException('Invalid credentials');
+      }
+      if (typeof password !== 'string' || !password) {
+        throw new UnauthorizedException('Invalid credentials');
+      }
+      const user = await this.prisma.user.findFirst({
+        where: { OR: [{ email: loginId }, { username: loginId }] },
+      });
+
+      if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+        throw new UnauthorizedException('Invalid credentials');
+      }
+
+      const payload = { sub: user.id, email: user.email, role: user.role };
+      const refreshToken = this.jwtService.sign({ sub: user.id, jti: randomUUID() }, { expiresIn: '7d' });
+
+      try {
+        await this.prisma.refreshToken.create({
+          data: {
+            userId: user.id,
+            hashedToken: this.hashToken(refreshToken),
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          },
+        });
+      } catch (dbErr) {
+        console.error('RefreshToken create error:', dbErr);
+      }
+
+      return {
+        accessToken: this.jwtService.sign(payload),
+        refreshToken,
+        user: {
+          id: user.id,
+          email: user.email,
+          username: user.username,
+          role: user.role,
+        },
+      };
+    } catch (err) {
+      console.error('Login error details:', err);
+      throw err;
+    }
   }
 
   async refresh(refreshToken: string) {
@@ -126,8 +136,6 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    // Refresh tokens carry only sub; access tokens carry email. Refuse to
-    // "refresh" from an access token so the two can't be interchanged.
     if (!payload?.sub || typeof payload.sub !== 'string' || payload.email) {
       throw new UnauthorizedException('Invalid refresh token');
     }
@@ -136,16 +144,12 @@ export class AuthService {
     try {
       user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
     } catch {
-      // Malformed sub (e.g. non-UUID) fails Prisma validation — still a 401.
       throw new UnauthorizedException('Invalid refresh token');
     }
     if (!user) {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    // Atomically consume the presented token: exactly one concurrent
-    // rotation can flip revoked:false -> true, so a replayed token finds
-    // zero rows and gets a 401 instead of a second fresh pair.
     const consumed = await this.prisma.refreshToken.updateMany({
       where: {
         hashedToken: this.hashToken(refreshToken),
@@ -166,7 +170,7 @@ export class AuthService {
       data: {
         userId: user.id,
         hashedToken: hashedNewToken,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       },
     });
     
@@ -184,9 +188,6 @@ export class AuthService {
   }
 
   async logout(userId: string, refreshToken?: string) {
-    // Revoke the presented token, or every active token for the user when
-    // none is presented (e.g. access already expired). Always succeeds —
-    // logout must never leak whether a token was valid.
     try {
       if (refreshToken && typeof refreshToken === 'string') {
         await this.prisma.refreshToken.updateMany({
@@ -200,13 +201,12 @@ export class AuthService {
         });
       }
     } catch {
-      // ignore — client state is cleared regardless
+      // ignore
     }
     return { loggedOut: true };
   }
 
   async getMe(userId: string) {
-    // NOTE: never return passwordHash — it used to leak through this route.
     return this.prisma.user.findUnique({
       where: { id: userId },
       select: {

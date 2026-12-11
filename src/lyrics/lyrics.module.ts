@@ -5,6 +5,7 @@ import { CacheModule } from '../common/cache.module';
 import { LrcLibLyricsProvider } from './providers/lrclib.provider';
 import { KuGouLyricsProvider } from './providers/kugou.provider';
 import { LyricsOvhLyricsProvider } from './providers/lyricsovh.provider';
+import { LyricsEnhancementService } from './lyrics-enhancement.service';
 
 @Module({
   imports: [CacheModule],
@@ -14,6 +15,7 @@ import { LyricsOvhLyricsProvider } from './providers/lyricsovh.provider';
     LrcLibLyricsProvider,
     KuGouLyricsProvider,
     LyricsOvhLyricsProvider,
+    LyricsEnhancementService,
   ],
   exports: [LyricsService],
 })

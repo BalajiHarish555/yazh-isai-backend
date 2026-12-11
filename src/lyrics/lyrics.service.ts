@@ -4,6 +4,7 @@ import { LyricsProvider } from './lyrics.provider';
 import { LrcLibLyricsProvider } from './providers/lrclib.provider';
 import { KuGouLyricsProvider } from './providers/kugou.provider';
 import { LyricsOvhLyricsProvider } from './providers/lyricsovh.provider';
+import { LyricsEnhancementService } from './lyrics-enhancement.service';
 import fetch from 'node-fetch';
 
 interface LyricsResponse {
@@ -26,7 +27,10 @@ export class LyricsService {
   private readonly logger = new Logger(LyricsService.name);
   private readonly providers: LyricsProvider[];
 
-  constructor(private cacheService: CacheService) {
+  constructor(
+    private cacheService: CacheService,
+    private readonly enhancementService: LyricsEnhancementService,
+  ) {
     // Initialize providers in order of preference. LrcLib is the primary
     // source (fast, synced+plain incl. Tamil catalog). KuGou is second
     // (synced LRC via hash lookup, strong Asian catalog, no auth).
@@ -310,12 +314,44 @@ export class LyricsService {
       
       // Cache the empty result for 1 hour to prevent repeated requests
       await this.cacheService.set(cacheKey, results, 3600);
-      
+
       this.logger.log(`Lyrics search completed for snippet "${snippet}" (took ${Date.now() - startTime}ms)`);
       return results;
     } catch (error: any) {
       this.logger.error(`Error searching lyrics by snippet "${snippet}":`, error.message);
       return null;
     }
+  }
+
+  async getEnhancedLyrics(artist: string, track: string): Promise<{ enhanced: import('./lyrics-enhancement.service').EnhancedLyricsResponse | null; provider: string }> {
+    const result = await this.getLyricsWithSync(artist, track);
+    if (!result) {
+      return { enhanced: null, provider: '' };
+    }
+    const provider = 'LrcLib';
+    const enhanced = await this.enhancementService.enhanceLyrics(
+      artist,
+      track,
+      result.lyrics,
+      result.synced,
+      provider,
+    );
+    return { enhanced, provider };
+  }
+
+  async getKaraokeData(artist: string, track: string) {
+    const result = await this.getLyricsWithSync(artist, track);
+    if (!result || !result.synced) {
+      return null;
+    }
+    return this.enhancementService.extractKaraokeData(result.synced);
+  }
+
+  getProviderList(): Array<{ name: string; hasSynced: boolean }> {
+    return [
+      { name: 'LrcLib', hasSynced: true },
+      { name: 'KuGou', hasSynced: true },
+      { name: 'LyricsOvh', hasSynced: false },
+    ];
   }
 }

@@ -1,4 +1,4 @@
-import { Controller, Get, Post } from '@nestjs/common';
+import { Controller, Get, Post, Query } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { TidalService } from './tidal.service';
 
@@ -12,8 +12,9 @@ export class TidalController {
   }
 
   /**
-   * Start a device-code login. Returns the URL to open in a browser
-   * (link.tidal.com/{code}) and a userCode to approve.
+   * Generate a PKCE auth URL. Frontend opens `loginUrl` in a WebView / browser.
+   * After the user approves at Tidal, it redirects back to REDIRECT_URI with ?code=...&state=....
+   * The frontend then calls POST /tidal/callback?code=<code>&state=<state>.
    */
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Get('login')
@@ -26,8 +27,19 @@ export class TidalController {
   }
 
   /**
-   * Poll for login approval. Call repeatedly (every ~5s) until
-   * loggedIn: true is returned.
+   * Exchange the authorization code + state for access/refresh tokens.
+   * Called after the user approves login at Tidal and is redirected back.
+   */
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Post('callback')
+  async callback(@Query('code') code: string, @Query('state') state: string) {
+    if (!code) return { ok: false, error: 'Missing authorization code' };
+    if (!state) return { ok: false, error: 'Missing state parameter' };
+    return this.tidalService.exchangeAuthCode(code, state);
+  }
+
+  /**
+   * Poll endpoint kept for backward compat — not used by the new PKCE flow.
    */
   @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Get('poll')

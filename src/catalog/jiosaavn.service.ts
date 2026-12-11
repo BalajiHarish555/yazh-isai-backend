@@ -159,18 +159,23 @@ export class JioSaavnService {
     title: string,
     artists: string,
   ): Promise<SaavnStreamDetails | null> {
-    const build = (streamUrl: string, bitrate: number): SaavnStreamDetails => ({
-      streamUrl,
-      bitrate,
-      codec: 'AAC',
-      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
-      qualityLabel: bitrate === 320 ? '320kbps AAC (High)' : '160kbps AAC (Medium)',
-      quality: bitrate === 320 ? 'high' : 'medium',
-      isLossless: false,
-      source: 'JioSaavn',
-      title,
-      artists,
-    });
+    const build = (streamUrl: string, bitrate: number): SaavnStreamDetails => {
+    // Saavn CDN delivers AAC in MP4 containers. 320kbps AAC is the
+      // highest-quality tier Saavn offers — perceptually very close to lossless.
+      const is320 = bitrate >= 320;
+      return {
+        streamUrl,
+        bitrate,
+        codec: 'AAC',
+        mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+        qualityLabel: is320 ? `High Quality AAC (320kbps)` : `AAC ${bitrate}kbps`,
+        quality: 'high' as const,
+        isLossless: false,
+        source: is320 ? 'JioSaavn HQ' : 'JioSaavn',
+        title,
+        artists,
+      };
+    };
     const url160 = this.tierUrl(raw, 160);
     if (quality === 'saver') {
       if (!url160 || !(await this.verifyStream(url160).catch(() => false))) return null;

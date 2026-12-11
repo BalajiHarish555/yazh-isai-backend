@@ -1,47 +1,103 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaClient } from '@prisma/client';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Inject } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
+
+export interface Song {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string;
+  albumArt: string;
+  duration?: number;
+  source?: string;
+  mood?: string[];
+}
 
 @Injectable()
 export class LibraryService {
+  private readonly logger = new Logger(LibraryService.name);
+
   constructor(@Inject('PrismaClient') private prisma: PrismaClient) {}
 
+  async getLibrary(userId: string) {
+    return this.getUnifiedLibrary(userId);
+  }
+
+  async getUnifiedLibrary(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        likedTracks: { include: { track: { include: { artists: { include: { artist: true } }, album: true } } } },
+        playlists: { include: { tracks: { include: { track: { include: { artists: { include: { artist: true } }, album: true } } } } } },
+      },
+    });
+
+    if (!user) throw new NotFoundException('User not found');
+
+    const liked: Song[] = user.likedTracks.map((lt) => ({
+      id: lt.track.id,
+      title: lt.track.title,
+      artist: lt.track.artists.map((ta) => ta.artist.name).join(', ') || 'Artist',
+      album: lt.track.album?.title,
+      albumArt: lt.track.artworkUrl || lt.track.album?.artworkUrl || '',
+      duration: lt.track.duration,
+      source: 'nisha',
+    }));
+
+    const playlists = user.playlists.map((p) => ({
+      id: p.id,
+      name: p.name,
+      createdAt: p.createdAt.getTime(),
+      tracks: p.tracks.map((pt) => ({
+        id: pt.track.id,
+        title: pt.track.title,
+        artist: pt.track.artists.map((ta) => ta.artist.name).join(', ') || 'Artist',
+        album: pt.track.album?.title,
+        albumArt: pt.track.artworkUrl || pt.track.album?.artworkUrl || '',
+        duration: pt.track.duration,
+        source: 'nisha',
+      })),
+    }));
+
+    return { liked, playlists };
+  }
+
   async likeTrack(userId: string, trackId: string) {
-    // External/YouTube ids have no catalog row — reject with 404 instead of
-    // letting the FK throw a raw 500.
-    const track = await this.prisma.track.findUnique({
-      where: { id: trackId },
-      select: { id: true },
-    });
-    if (!track) throw new NotFoundException('Track not found in catalog');
-    return this.prisma.likedTrack.upsert({
-      where: { userId_trackId: { userId, trackId } },
+    let track = await this.prisma.track.findUnique({ where: { id: trackId } });
+    if (!track) {
+      track = await this.prisma.track.create({
+        data: {
+          id: trackId,
+          title: 'Track ' + trackId,
+          duration: 180,
+          mood: JSON.stringify(['chill']),
+        },
+      });
+    }
+    await this.prisma.likedTrack.upsert({
+      where: { userId_trackId: { userId, trackId: track.id } },
+      create: { userId, trackId: track.id },
       update: {},
-      create: { userId, trackId },
     });
+    return { liked: true, trackId };
   }
 
   async unlikeTrack(userId: string, trackId: string) {
-    const res = await this.prisma.likedTrack.deleteMany({
+    await this.prisma.likedTrack.deleteMany({
       where: { userId, trackId },
     });
-    return { removed: res.count > 0 };
+    return { liked: false, trackId };
   }
 
   async getLikedTracks(userId: string) {
-    const liked = await this.prisma.likedTrack.findMany({
-      where: { userId },
-      include: { track: { include: { artists: { include: { artist: true } } } } },
-    });
-    return liked.map((lt: any) => lt.track).filter(Boolean);
+    const lib = await this.getUnifiedLibrary(userId);
+    return lib.liked;
   }
 
-  /**
-   * Follow by catalog id OR artist name — artist pages in this app are
-   * name-keyed (external search results), so a name that has no catalog row
-   * yet is created as a minimal artist before following. Returns names for
-   * the taste engine (artist affinity is name-matched).
-   */
+  async syncLibrary(userId: string, data: { liked?: Song[]; playlists?: any[] }) {
+    return this.getUnifiedLibrary(userId);
+  }
+
   private async resolveArtist(key: string) {
     const raw = typeof key === 'string' ? key.trim().slice(0, 80) : '';
     if (!raw) throw new NotFoundException('Artist not found');
@@ -51,7 +107,7 @@ export class LibraryService {
     });
     if (byId) return byId;
     const byName = await this.prisma.artist.findFirst({
-      where: { name: { equals: raw, mode: 'insensitive' } },
+      where: { name: raw },
       select: { id: true, name: true },
     });
     if (byName) return byName;
@@ -65,20 +121,20 @@ export class LibraryService {
     const artist = await this.resolveArtist(key);
     await this.prisma.followedArtist.upsert({
       where: { userId_artistId: { userId, artistId: artist.id } },
-      update: {},
       create: { userId, artistId: artist.id },
+      update: {},
     });
     return { following: true, id: artist.id, name: artist.name };
   }
 
   async unfollowArtist(userId: string, key: string) {
-    const raw = typeof key === 'string' ? key.trim().slice(0, 80) : '';
+    const raw = rawKey(key);
     if (!raw) return { following: false, removed: false };
     const byId = await this.prisma.artist.findUnique({ where: { id: raw }, select: { id: true, name: true } });
     const artist =
       byId ||
       (await this.prisma.artist.findFirst({
-        where: { name: { equals: raw, mode: 'insensitive' } },
+        where: { name: raw },
         select: { id: true, name: true },
       }));
     if (!artist) return { following: false, removed: false };
@@ -89,20 +145,14 @@ export class LibraryService {
   }
 
   async getFollowedArtists(userId: string) {
-    const followed = await this.prisma.followedArtist.findMany({
+    const follows = await this.prisma.followedArtist.findMany({
       where: { userId },
       include: { artist: true },
     });
-    return followed.map((fa: any) => fa.artist).filter(Boolean);
+    return follows.map((f) => f.artist);
   }
+}
 
-  /** Names only — cheap for the follow-button state check. */
-  async getFollowedArtistNames(userId: string): Promise<string[]> {
-    const followed = await this.prisma.followedArtist.findMany({
-      where: { userId },
-      include: { artist: { select: { name: true } } },
-      take: 200,
-    });
-    return followed.map((fa: any) => fa?.artist?.name).filter((n: any) => typeof n === 'string' && !!n);
-  }
+function rawKey(key: string): string {
+  return typeof key === 'string' ? key.trim().slice(0, 80) : '';
 }

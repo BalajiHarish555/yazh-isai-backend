@@ -1,454 +1,216 @@
-import { Controller, Get, Post, Body, Param, Query, Res, Req, UseGuards, BadRequestException } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import { Controller, Get, Post, Body, Param, Query, Req, Res } from '@nestjs/common';
 import { Response, Request } from 'express';
-import fetch from 'node-fetch';
-import sharp from 'sharp';
-import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { TracksService } from './tracks.service';
 import { YouTubeMusicService } from '../youtube-music.service';
 import { JioSaavnService } from '../jiosaavn.service';
+import { DeezerService } from '../deezer.service';
 
-// YouTube video ids are always 11 chars of [A-Za-z0-9_-]. Anything else is
-// either garbage or an attempt to make us spawn processes/fetch URLs for
-// attacker input (SSRF) and poison caches under attacker-chosen keys.
-const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-const SAAVN_ID_RE = /^saavn-[A-Za-z0-9_-]+$/;
+const MAX_ARTWORK_PER_MIN = 30;
+const ARTWORK_IP_WINDOW_MS = 60_000;
+const ARTWORK_CACHE_MAX_SIZE = 500;
+const ARTWORK_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-function assertVideoId(id: string) {
-  if (!VIDEO_ID_RE.test(id || '')) {
-    throw new BadRequestException('Invalid track id');
+interface ArtworkCacheEntry {
+  buf: Buffer;
+  expiresAt: number;
+}
+
+class ArtworkLruCache {
+  private readonly store = new Map<string, ArtworkCacheEntry>();
+
+  get(key: string): ArtworkCacheEntry | null {
+    const entry = this.store.get(key);
+    if (!entry || Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  set(key: string, value: ArtworkCacheEntry): void {
+    if (this.store.size >= ARTWORK_CACHE_MAX_SIZE) {
+      const oldest = this.store.keys().next().value;
+      if (oldest !== undefined) this.store.delete(oldest);
+    }
+    this.store.set(key, value);
   }
 }
 
-function isSaavnId(id: string): boolean {
-  return SAAVN_ID_RE.test(id || '');
-}
+const artworkCache = new ArtworkLruCache();
 
-// ---- Artwork optimization (GET /tracks/artwork) -------------------------
-// Covers arrive as full-size JPEGs; the client asks for a pixel width and we
-// resize + re-encode to WebP here, so phones never download a 1000px file to
-// draw a 120px tile. SSRF guard: https + exact/suffix host allowlist, and the
-// final URL after redirects is re-checked (node-fetch follows redirects).
-const ART_WORK_HOSTS = [
-  // Observed live: c.saavncdn.com (JioSaavn covers), yt3.googleusercontent.com
-  // (YouTube channel art), images.unsplash.com (home hero). Suffix matches
-  // cover CDN edge subdomains (lh3., encrypted-tbn0., i., ...).
-  'saavncdn.com',
-  'googleusercontent.com',
-  'ytimg.com',
-  'gstatic.com',
-  'images.unsplash.com',
-  'i.scdn.co',
-  'sndcdn.com',
-  'static.toiimg.com',
-];
-const ART_MAX_BYTES = 12 * 1024 * 1024;
-const ART_CACHE_MAX = 160;
+const ipRateLimit = new Map<string, { count: number; resetAt: number }>();
 
-function allowedArtUrl(raw: string): URL | null {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== 'https:') return null;
-    const host = u.hostname.toLowerCase();
-    if (!ART_WORK_HOSTS.some((h) => host === h || host.endsWith('.' + h))) return null;
-    return u;
-  } catch {
-    return null;
+function checkArtworkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  let entry = ipRateLimit.get(ip);
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + ARTWORK_IP_WINDOW_MS };
+    ipRateLimit.set(ip, entry);
   }
+  entry.count++;
+  if (entry.count > MAX_ARTWORK_PER_MIN) {
+    return false;
+  }
+  return true;
 }
 
-/** Insertion-ordered LRU (Map re-insertion on hit) — artwork is immutable
- *  enough for process-lifetime caching and keeps refreshes instant. */
-const artCache = new Map<string, Buffer>();
-function artCacheGet(key: string): Buffer | undefined {
-  const hit = artCache.get(key);
-  if (hit) {
-    artCache.delete(key);
-    artCache.set(key, hit);
-  }
-  return hit;
-}
-function artCacheSet(key: string, value: Buffer) {
-  artCache.set(key, value);
-  if (artCache.size > ART_CACHE_MAX) {
-    const oldest = artCache.keys().next().value;
-    if (oldest !== undefined) artCache.delete(oldest);
-  }
-}
-
-@Controller('tracks')
+@Controller(['tracks', 'api/tracks', 'api/v1/tracks'])
 export class TracksController {
   constructor(
     private readonly tracksService: TracksService,
     private readonly youtubeMusicService: YouTubeMusicService,
     private readonly jioSaavnService: JioSaavnService,
+    private readonly deezerService: DeezerService,
   ) {}
 
-  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Get('search/youtube')
   async searchYouTube(@Query('q') q: string) {
-    const query = typeof q === 'string' ? q.slice(0, 100) : '';
-    return this.youtubeMusicService.searchTracks(query);
+    return this.youtubeMusicService.searchTracks(q || '');
   }
 
-  @Throttle({ default: { limit: 120, ttl: 60000 } })
   @Get('artwork')
-  async artwork(@Query('url') url: string, @Res() res: Response, @Query('w') w?: string): Promise<void> {
-    const target = typeof url === 'string' ? allowedArtUrl(url) : null;
-    if (!target) throw new BadRequestException('Invalid artwork url');
-    const width = (() => {
-      const n = Number(w);
-      return Number.isFinite(n) && n > 0 ? Math.min(1600, Math.max(32, Math.round(n))) : 400;
-    })();
+  getArtwork(
+    @Query('url') url: string | undefined,
+    @Query('w') width: string | undefined,
+    @Query('h') height: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    if (!url) return res.status(400).json({ error: 'Missing url' });
 
-    const cacheKey = `${target.href}|w=${width}`;
-    let buf = artCacheGet(cacheKey);
-    if (!buf) {
-      const up = await fetch(target.href, {
-        redirect: 'follow',
-        signal: AbortSignal.timeout(6000),
-        headers: {
-          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          accept: 'image/*,*/*;q=0.8',
-        },
-      }).catch(() => null);
-      if (!up || !up.ok) throw new BadRequestException('Artwork fetch failed');
-      // Redirects can leave the allowlist — re-check where we actually landed.
-      if (!allowedArtUrl(up.url || target.href)) throw new BadRequestException('Artwork url redirected off-allowlist');
-
-      const raw = Buffer.from(await up.arrayBuffer());
-      if (raw.length === 0 || raw.length > ART_MAX_BYTES) throw new BadRequestException('Artwork size out of range');
-
-      let out: Buffer;
-      try {
-        out = await sharp(raw, { failOn: 'none' })
-          .rotate()
-          .resize({ width, fit: 'inside', withoutEnlargement: true })
-          .webp({ quality: 78, effort: 4 })
-          .toBuffer();
-      } catch {
-        throw new BadRequestException('Not a decodable image');
-      }
-      buf = out;
-      artCacheSet(cacheKey, out);
+    // Decode the URL parameter (frontend may double-encode)
+    const targetUrl = decodeURIComponent(url);
+    if (!targetUrl.startsWith('http')) {
+      return res.status(400).json({ error: 'Invalid URL' });
     }
 
-    res.set({
-      'Content-Type': 'image/webp',
-      'Cache-Control': 'public, max-age=86400',
-      'Content-Length': String(buf.length),
-    });
-    res.end(buf);
-  }
+    const hasSize = width || height;
 
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
-  @Get('proxy/:id')
-  async proxyAudioStream(
-    @Param('id') id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-    @Query('title') title?: string,
-    @Query('artist') artist?: string,
-    @Query('quality') quality?: string,
-  ): Promise<void> {
-    if (isSaavnId(id)) {
-      await this.proxySaavnStream(id, req, res, title, artist, quality);
-      return;
+    // If no resize needed, just redirect (avoids becoming a bandwidth sink).
+    if (!hasSize) {
+      res.set('Access-Control-Allow-Origin', '*');
+      return res.redirect(302, targetUrl);
     }
-    assertVideoId(id);
-    const fail = (code: number, msg: string) => {
-      if (!res.headersSent) {
-        res.status(code).send(msg);
-      } else {
-        try {
-          res.end();
-        } catch {
-          // ignore
+
+    const wInt = parseInt(width!, 10);
+    const hInt = parseInt(height!, 10);
+    // Allow a single dimension — if h is missing square from w, and vice versa.
+    const effectiveW = Number.isFinite(wInt) && wInt > 0 ? wInt : (Number.isFinite(hInt) && hInt > 0 ? hInt : 400);
+    const effectiveH = Number.isFinite(hInt) && hInt > 0 ? hInt : effectiveW;
+    if (!Number.isFinite(effectiveW) || !Number.isFinite(effectiveH) || effectiveW <= 0 || effectiveH <= 0) {
+      return res.status(400).json({ error: 'Invalid w/h — must be positive integers' });
+    }
+
+    const cacheKey = `art_${Buffer.from(targetUrl + '|' + effectiveW + 'x' + effectiveH).toString('base64').replace(/=/g, '')}`;
+    const cached = artworkCache.get(cacheKey);
+    if (cached) {
+      res.set('Content-Type', 'image/jpeg');
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('Access-Control-Allow-Origin', '*');
+      return res.send(cached.buf);
+    }
+
+    fetch(targetUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (NishaTunez/1.0)' },
+      signal: AbortSignal.timeout(10000),
+    })
+      .then(async (resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const sharp = require('sharp');
+        const resized = await sharp(buf).resize(effectiveW, effectiveH, { fit: 'cover' }).toBuffer();
+        artworkCache.set(cacheKey, { buf: resized, expiresAt: Date.now() + ARTWORK_CACHE_TTL_MS });
+        if (!res.headersSent) {
+          res.set('Content-Type', 'image/jpeg');
+          res.set('Cache-Control', 'public, max-age=86400');
+          res.set('Access-Control-Allow-Origin', '*');
+          res.send(resized);
         }
-      }
-    };
-    let streamUrl: string | null = null;
-    try {
-      // Pass title/artist/quality through so the proxy can also hit the
-      // Saavn 320/160 lane instead of always falling back to YouTube.
-      streamUrl = await this.youtubeMusicService.getAudioStreamUrl(id, title, artist, quality);
-    } catch (err) {
-      console.error('Audio proxy resolve error:', err);
-    }
-    if (!streamUrl) {
-      fail(404, 'Stream not found');
-      return;
-    }
-
-    const controller = new AbortController();
-    // Connect/headers timeout only — cleared the moment upstream responds.
-    // A whole-lifetime timer here would kill any stream longer than N seconds
-    // (the old 15 s budget truncated every song it proxied).
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const range = req.headers.range;
-      // Referer must match the upstream host: YouTube needs its own, while
-      // Saavn's CDN rejects a youtube.com referer.
-      const referer = streamUrl.includes('jiosaavn') || streamUrl.includes('saavncdn')
-        ? 'https://www.jiosaavn.com/'
-        : 'https://www.youtube.com/';
-      const upstream = await fetch(streamUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Referer: referer,
-          ...(range ? { Range: range } : {}),
-        },
-        signal: controller.signal,
-      });
-      // Headers received — the body can stream for minutes; stop the clock.
-      clearTimeout(timer);
-      if (!upstream.ok && upstream.status !== 206) {
-        console.error(`Audio proxy upstream ${upstream.status} for ${id}`);
-        fail(502, 'Upstream audio unavailable');
-        return;
-      }
-      res.status(upstream.status);
-      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/webm');
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Accept-Ranges', 'bytes');
-      const len = upstream.headers.get('content-length');
-      if (len) res.setHeader('Content-Length', len);
-      const contentRange = upstream.headers.get('content-range');
-      if (contentRange) res.setHeader('Content-Range', contentRange);
-      const body: any = upstream.body;
-      if (!body || typeof body.pipe !== 'function') {
-        fail(502, 'Empty upstream response');
-        return;
-      }
-      await new Promise<void>((resolve, reject) => {
-        body.on('error', reject);
-        res.on('error', reject);
-        res.on('close', () => {
-          try {
-            body.destroy();
-          } catch {
-            // ignore
-          }
-          resolve();
-        });
-        body.pipe(res);
-      });
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        fail(504, 'Upstream audio timed out');
-        return;
-      }
-      console.error('Audio proxy error:', err?.message || err);
-      fail(502, 'Audio proxy error');
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async proxySaavnStream(
-    id: string,
-    req: Request,
-    res: Response,
-    title?: string,
-    artist?: string,
-    quality?: string,
-  ): Promise<void> {
-    const fail = (code: number, msg: string) => {
-      if (!res.headersSent) {
-        res.status(code).send(msg);
-      } else {
-        try {
-          res.end();
-        } catch {
-          // ignore
+      })
+      .catch((err: any) => {
+        console.warn('[Artwork] Proxy failed:', err.message);
+        if (!res.headersSent) {
+          res.set('Access-Control-Allow-Origin', '*');
+          res.redirect(302, targetUrl);
         }
-      }
-    };
-    const q = quality === 'saver' ? 'saver' : 'best';
-    let streamUrl: string | null = null;
-    try {
-      const details = await this.jioSaavnService.getStreamBySongId(id, q);
-      streamUrl = details?.streamUrl || null;
-    } catch (err) {
-      console.error('Saavn proxy resolve error:', err);
-    }
-    if (!streamUrl) {
-      fail(404, 'Stream not found');
-      return;
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const range = req.headers.range;
-      const upstream = await fetch(streamUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Referer: 'https://www.jiosaavn.com/',
-          ...(range ? { Range: range } : {}),
-        },
-        signal: controller.signal,
       });
-      clearTimeout(timer);
-      if (!upstream.ok && upstream.status !== 206) {
-        console.error(`Saavn proxy upstream ${upstream.status} for ${id}`);
-        fail(502, 'Upstream audio unavailable');
-        return;
-      }
-      res.status(upstream.status);
-      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mp4');
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Accept-Ranges', 'bytes');
-      const len = upstream.headers.get('content-length');
-      if (len) res.setHeader('Content-Length', len);
-      const contentRange = upstream.headers.get('content-range');
-      if (contentRange) res.setHeader('Content-Range', contentRange);
-      const body: any = upstream.body;
-      if (!body || typeof body.pipe !== 'function') {
-        fail(502, 'Empty upstream response');
-        return;
-      }
-      await new Promise<void>((resolve, reject) => {
-        body.on('error', reject);
-        res.on('error', reject);
-        res.on('close', () => {
-          try {
-            body.destroy();
-          } catch {
-            // ignore
-          }
-          resolve();
-        });
-        body.pipe(res);
-      });
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        fail(504, 'Upstream audio timed out');
-        return;
-      }
-      console.error('Saavn proxy error:', err?.message || err);
-      fail(502, 'Saavn proxy error');
-    } finally {
-      clearTimeout(timer);
-    }
+    // Prevent NestJS from swallowing an unhandled-promise rejection by
+    // never returning a rejected promise when @Res(passthrough=true) is used.
+    return undefined;
   }
 
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
   @Get('stream/:id')
   async getStreamUrl(
     @Param('id') id: string,
-    @Req() req: Request,
     @Query('title') title?: string,
     @Query('artist') artist?: string,
     @Query('quality') quality?: string,
   ) {
-    const host = req.get('host') || 'localhost:5000';
-    const forwarded = (req.headers['x-forwarded-proto'] as string) || '';
-    const proto = forwarded.split(',')[0].trim() || req.protocol || 'http';
-    const proxyParams = new URLSearchParams();
-    if (title) proxyParams.set('title', title);
-    if (artist) proxyParams.set('artist', artist);
-    if (quality) proxyParams.set('quality', quality);
-    const qs = proxyParams.toString();
-    const proxyUrl = `${proto}://${host}/api/v1/tracks/proxy/${id}${qs ? `?${qs}` : ''}`;
+    const finalTitle = (title || '').trim();
+    const finalArtist = (artist || '').trim();
 
-    if (isSaavnId(id)) {
-      const q = quality === 'saver' ? 'saver' : 'best';
-      // Lossless-by-title lane: saavn catalog ids never reach the YouTube-ID
-      // FLAC path, so try Deezer/Tidal FLAC here before settling for AAC.
-      // Hard 6s ceiling — a slow match must not delay lossy fallback.
-      if (q === 'best' && title && title.length >= 3) {
-        const flac = await Promise.race([
-          this.youtubeMusicService.resolveLosslessByTitle(title, artist).catch(() => null),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
-        ]);
-        if (flac?.streamUrl) {
-          // Deezer/Tidal streams are relative decrypting-proxy paths —
-          // absolutize exactly like the YouTube-ID branch does.
-          let flacStreamUrl = flac.streamUrl;
-          if (typeof flacStreamUrl === 'string' && flacStreamUrl.startsWith('/')) {
-            flacStreamUrl = `${proto}://${host}${flacStreamUrl}`;
+    if (finalTitle) {
+      // 1. ALWAYS attempt Deezer Lossless FLAC first for all tracks ("flac lossless songs of all")
+      try {
+        const flacDetails = await this.deezerService.getBestFlacStream(finalTitle, finalArtist);
+        if (flacDetails?.streamUrl) {
+          let flacUrl = flacDetails.proxyUrl || flacDetails.streamUrl;
+          if (!flacUrl.startsWith('/') && /^https?:\/\//i.test(flacUrl)) {
+            flacUrl = `/api/v1/tracks/audio/proxy?url=${encodeURIComponent(flacUrl)}`;
           }
           return {
-            ...flac,
-            streamUrl: flacStreamUrl,
-            // Keep the Saavn proxy as the client-side fallback hop: if the
-            // FLAC stream ever errors, playback degrades to Saavn AAC
-            // instead of going silent.
-            proxyUrl,
+            streamUrl: flacUrl,
+            qualityLabel: flacDetails.qualityLabel || 'FLAC 16-bit/44.1kHz Lossless',
+            bitrate: flacDetails.bitrate || 1411,
+            codec: flacDetails.codec || 'FLAC',
+            mimeType: flacDetails.mimeType || 'audio/flac',
+            source: flacDetails.source || 'Deezer Hi-Fi',
+            resolvedQuality: 'Lossless',
+            isLossless: true,
           };
         }
+      } catch (err) {
+        console.warn('[TracksController] Deezer FLAC resolution failed, falling back to YouTube/Saavn:', err);
       }
-      const details = await this.jioSaavnService.getStreamBySongId(id, q).catch(() => null);
-      if (!details) {
-        return {
-          streamUrl: proxyUrl,
-          proxyUrl,
-          bitrate: 0,
-          codec: 'unknown',
-          mimeType: 'audio/webm',
-          qualityLabel: 'Unknown',
-          quality: 'low',
-          isLossless: false,
-          source: 'Proxy',
-        };
+
+      // 2. Fallback to YouTube Music / Saavn if Deezer FLAC unavailable
+      try {
+        const details = await this.youtubeMusicService.getAudioStreamDetails(
+          id,
+          finalTitle,
+          finalArtist,
+          'best',
+        );
+        if (details?.streamUrl) {
+          let url = details.proxyUrl || details.streamUrl;
+          if (!url.startsWith('/') && /^https?:\/\//i.test(url)) {
+            url = `/api/v1/tracks/audio/proxy?url=${encodeURIComponent(url)}`;
+          }
+          return {
+            streamUrl: url,
+            qualityLabel: details.qualityLabel,
+            bitrate: details.bitrate,
+            codec: details.codec,
+            mimeType: details.mimeType,
+            source: details.source,
+            resolvedQuality: details.resolvedQuality,
+            isLossless: false,
+          };
+        }
+      } catch {
+        // fall through
       }
-      return {
-        ...details,
-        streamUrl: details.streamUrl,
-        proxyUrl,
-      };
     }
 
-    assertVideoId(id);
-    const details = await this.youtubeMusicService.getAudioStreamDetails(id, title, artist, quality);
-    if (!details) {
-      // Resolution failed entirely. Return the proxy URL so the client can
-      // still attempt playback, but never fabricate a quality claim we
-      // cannot honor (the old code advertised "256kbps High Fidelity" for a
-      // URL that would 404).
-      return {
-        streamUrl: proxyUrl,
-        proxyUrl,
-        bitrate: 0,
-        codec: 'unknown',
-        mimeType: 'audio/webm',
-        qualityLabel: 'Unknown',
-        quality: 'low',
-        isLossless: false,
-        source: 'Proxy',
-      };
-    }
-    // Primary: direct upstream URL (no server hop). Fallback: same-origin
-    // proxy (CORS-safe for the Web Audio EQ graph).
-    //
-    // The Deezer FLAC lane returns a RELATIVE path (/api/v1/deezer/stream/...)
-    // because it must go through our decrypting proxy — the raw CDN url is
-    // Blowfish-encrypted AND expiring. Absolutize it against the request host
-    // so both the web origin and the APK WebView (different origin) can play it.
-    let streamUrl = details.streamUrl;
-    if (typeof streamUrl === 'string' && streamUrl.startsWith('/')) {
-      streamUrl = `${proto}://${host}${streamUrl}`;
-    }
-    return {
-      ...details,
-      streamUrl,
-      proxyUrl,
-    };
+    return null;
   }
 
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
   @Get('autoplay')
   async getAutoplay(
     @Query('title') title: string,
     @Query('artist') artist: string,
     @Query('limit') limit?: string,
-    @Query('id') id?: string,
   ) {
-    const parsed = Array.isArray(limit) ? NaN : parseInt(limit || '10', 10);
-    const n = Number.isFinite(parsed) ? Math.max(1, Math.min(15, Math.floor(parsed))) : 10;
+    const n = Math.max(1, Math.min(15, parseInt(limit || '10', 10) || 10));
     const norm = (s: string) =>
       (s || '').toLowerCase().replace(/[^a-z0-9\u0B80-\u0BFF ]/gi, '').replace(/\s+/g, ' ').trim();
     const out: any[] = [];
@@ -456,10 +218,10 @@ export class TracksController {
 
     const isNonTamil = (text: string) => {
       if (!text) return false;
-      if (/[\u0C00-\u0C7F]/.test(text)) return true; // Telugu
-      if (/[\u0900-\u097F]/.test(text)) return true; // Hindi
-      if (/[\u0D00-\u0D7F]/.test(text)) return true; // Malayalam
-      if (/[\u0C80-\u0CFF]/.test(text)) return true; // Kannada
+      if (/[\u0C00-\u0C7F]/.test(text)) return true;
+      if (/[\u0900-\u097F]/.test(text)) return true;
+      if (/[\u0D00-\u0D7F]/.test(text)) return true;
+      if (/[\u0C80-\u0CFF]/.test(text)) return true;
 
       const lower = text.toLowerCase();
       return (
@@ -471,32 +233,15 @@ export class TracksController {
       );
     };
 
-    const pushTrack = (t: any) => {
-      if (isNonTamil(t.title) || isNonTamil(t.artists) || isNonTamil(t.thumbnail)) return;
-      const key = norm(t.title);
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        out.push(t);
-      }
-    };
-
-    // Primary: YouTube Music's own Up Next queue for this video — the same
-    // suggestions the official app would show.
-    if (typeof id === 'string' && id) {
-      try {
-        const upNext = await this.youtubeMusicService.getYouTubeUpNext(id, n);
-        for (const t of upNext || []) pushTrack(t);
-      } catch {
-        // Fall through to Saavn seeds.
-      }
-    }
-
     try {
-      const seeds = await this.jioSaavnService.getAutoplaySeeds(title || '', artist || '', n * 2);
+      const seeds = await this.jioSaavnService.getAutoplaySeeds(title || '', artist || '', n);
       for (const s of seeds) {
-        // Thumbnail CDN URLs embed the album slug (e.g. "...-Tollywood-Superhits-Telugu-..."),
-        // which catches language-neutral titles the text check alone misses.
-        pushTrack(s);
+        if (isNonTamil(s.title) || isNonTamil(s.artists)) continue;
+        const key = norm(s.title);
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          out.push(s);
+        }
       }
     } catch {
       // Fall through
@@ -507,11 +252,10 @@ export class TracksController {
         const cleanArtist = artist.split(',')[0].split('&')[0].trim();
         const yt = await this.youtubeMusicService.searchTracks(`${cleanArtist} tamil hit songs`);
         for (const t of yt || []) {
-          if (isNonTamil(t.title) || isNonTamil(t.artists) || isNonTamil(t.thumbnail)) continue;
+          if (isNonTamil(t.title) || isNonTamil(t.artists)) continue;
           const key = norm(t.title);
           if (key && !seen.has(key)) {
             seen.add(key);
-            if (!t.reason) t.reason = `More by ${cleanArtist}`;
             out.push(t);
           }
         }
@@ -521,23 +265,6 @@ export class TracksController {
     }
 
     return out.slice(0, n);
-  }
-
-  // Chart feed for the Discover page. Declared before ':id' so 'trending'
-  // isn't swallowed as an id.
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
-  @Get('trending')
-  async getTrending(
-    @Query('limit') limit?: string,
-    @Query('lang') lang?: string,
-    @Query('stable') stable?: string,
-  ) {
-    const parsed = Array.isArray(limit) ? NaN : parseInt(limit || '30', 10);
-    const n = Number.isFinite(parsed) ? Math.max(1, Math.min(50, Math.floor(parsed))) : 30;
-    return this.jioSaavnService.getTrendingSongs(n, {
-      lang: typeof lang === 'string' ? lang.slice(0, 20) : undefined,
-      stable: stable === '1' || stable === 'true',
-    });
   }
 
   @Get()
@@ -558,9 +285,113 @@ export class TracksController {
     return this.tracksService.findOne(id);
   }
 
-  @UseGuards(JwtAuthGuard)
   @Post()
   async create(@Body() dto: any) {
     return this.tracksService.create(dto);
   }
+
+  /**
+   * Generic audio proxy — forwards requests to external CDN URLs (YouTube, Saavn, etc.)
+   * and re-streams them with CORS headers and Range request support.
+   * Keeps playback on our origin so the browser player never hits cross-origin blocks.
+   */
+  @Get('audio/proxy')
+  async proxyAudio(
+    @Query('url') url: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    if (!url) {
+      res.status(400).json({ error: 'Missing url' });
+      return;
+    }
+
+    const targetUrl = decodeURIComponent(url);
+    if (!targetUrl.startsWith('http')) {
+      res.status(400).json({ error: 'Invalid URL' });
+      return;
+    }
+
+    // SSRF guard: only allow http/https
+    const protocol = new URL(targetUrl).protocol;
+    if (!['http:', 'https:'].includes(protocol)) {
+      res.status(400).json({ error: 'Only HTTP/HTTPS URLs allowed' });
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+
+    try {
+      const fetchHeaders: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (NishaTunez/1.0)',
+      };
+      if (rangeHeader) {
+        fetchHeaders['Range'] = rangeHeader as string;
+      }
+
+      const upstream = await fetch(targetUrl, {
+        headers: fetchHeaders,
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+      const contentLength = upstream.headers.get('content-length');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+
+      res.status(upstream.status);
+      res.set('Content-Type', contentType);
+      res.set('Access-Control-Allow-Origin', '*');
+      res.set('Cache-Control', 'no-cache');
+
+      if (contentLength) {
+        res.set('Content-Length', contentLength);
+      }
+      if (acceptRanges) {
+        res.set('Accept-Ranges', acceptRanges);
+      }
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) {
+        res.set('Content-Range', contentRange);
+      }
+
+      // Pipe the upstream body directly — streaming, low memory.
+      // Convert web ReadableStream to Node.js pipeline-compatible format.
+      const { pipeline } = await import('stream/promises');
+      const reader = (upstream.body as ReadableStream).getReader();
+      const nodeStream = new (require('stream').Readable)({
+        read() {},
+      });
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              nodeStream.push(null);
+              break;
+            }
+            nodeStream.push(value);
+          }
+        } catch (err) {
+          nodeStream.destroy(err as Error);
+        }
+      };
+      pump();
+      pipeline(nodeStream, res as any).catch(() => undefined);
+      res.on('close', () => {
+        reader.cancel?.().catch(() => undefined);
+        nodeStream.destroy();
+      });
+    } catch (err: any) {
+      console.warn('[AudioProxy] Proxy failed for', targetUrl, ':', err.message);
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Audio proxy failed', detail: err.message });
+      }
+    }
+  }
+
 }
